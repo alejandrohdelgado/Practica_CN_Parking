@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+image_uri="${image_uri}"
+registry="$${image_uri%%/*}"
+
+dnf install -y docker
+systemctl enable --now docker
+
+aws ecr get-login-password --region us-east-1 |
+  docker login --username AWS --password-stdin "$registry"
+docker pull "$image_uri"
+docker run -d --restart unless-stopped \
+  --name computacion-nube-parking-api -p 8080:8080 "$image_uri"
