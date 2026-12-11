@@ -1,0 +1,67 @@
+name: Computacion Nube Parking
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+  pull_request:
+    branches:
+      - master
+      - develop
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest -v
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: test
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: computacion-nube-parking-deploy
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_DEFAULT_REGION: us-east-1
+      TF_STATE_BUCKET: computacion-nube-api-lab-ale
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 'latest'
+      - name: Check AWS session
+        run: aws sts get-caller-identity --query Account --output text
+      - name: Create container registry
+        run: |
+          terraform -chdir=infrastructure/registry init -input=false -backend-config="bucket=$TF_STATE_BUCKET"
+          terraform -chdir=infrastructure/registry apply -input=false -auto-approve
+          repository_url=$(terraform -chdir=infrastructure/registry output -raw repository_url)
+          echo "REPOSITORY_URL=$repository_url" >> "$GITHUB_ENV"
+      - name: Build and push image
+        run: |
+          registry="${REPOSITORY_URL%%/*}"
+          image_uri="$REPOSITORY_URL:$GITHUB_SHA"
+          aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$registry"
+          docker buildx build --platform linux/amd64 --tag "$image_uri" --push .
+          echo "TF_VAR_image_uri=$image_uri" >> "$GITHUB_ENV"
+      - name: Deploy to EC2
+        run: |
+          terraform -chdir=infrastructure/service init -input=false -backend-config="bucket=$TF_STATE_BUCKET"
+          terraform -chdir=infrastructure/service plan -input=false -out=service.tfplan
+          terraform -chdir=infrastructure/service apply -input=false service.tfplan
